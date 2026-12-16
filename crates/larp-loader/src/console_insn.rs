@@ -879,11 +879,12 @@ pub fn clzero_thunk_stats() -> (u64, u64) {
 fn host_has_clzero() -> bool {
     #[cfg(target_arch = "x86_64")]
     {
-        let max_ext = std::arch::x86_64::__cpuid(0x8000_0000).eax;
+        // SAFETY: CPUID is always safe to execute on x86_64.
+        let max_ext = unsafe { std::arch::x86_64::__cpuid(0x8000_0000) }.eax;
         if max_ext < 0x8000_0008 {
             return false;
         }
-        let ext = std::arch::x86_64::__cpuid(0x8000_0008);
+        let ext = unsafe { std::arch::x86_64::__cpuid(0x8000_0008) };
         ext.ebx & 1 != 0
     }
     #[cfg(not(target_arch = "x86_64"))]

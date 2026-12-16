@@ -794,6 +794,76 @@ fn physical() -> MutexGuard<'static, Physical> {
     PHYSICAL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+// ===== XAbstractor backend (LARP_MEM_BACKEND=xa) =====================
+//
+// O Abstrator separa EXISTIR de SER USADO: as páginas físicas do título
+// nascem em RAM commit (canônico) e a residência em VRAM é uma vista
+// derivada, criada/descartada pelo broker — nunca copiada de volta.
+//
+// Neste degrau (roadmap 2) o backend só assume a ALLOCAÇÃO física:
+// `XMemAllocatePhysicalPages` registra cada lote no ledger do xa-core e
+// devolve as páginas de um commit puro de RAM. O mapa
+// (`XMemMapPhysicalPages`) continua intocado — as views de section do
+// VODKA seguem funcionando sobre a nossa RAM. Zero copyback por
+// construção: nada aqui cria cópia em VRAM.
+
+/// O backend xa está ativo? Lido uma vez (o knob não muda no meio do run).
+fn xa_backend() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_MEM_BACKEND")
+            .map(|v| v.eq_ignore_ascii_case("xa"))
+            .unwrap_or(false)
+    })
+}
+
+/// O ledger do Abstrator, preenchido pelos lotes físicos do título.
+/// (xa-core completo entra no degrau 3; aqui só o registro de existência
+/// e as estatísticas — o broker de VRAM não é tocado neste degrau.)
+struct XaLedger {
+    /// (primeira_página, n_páginas) por lote, em ordem de alocação.
+    batches: Vec<(usize, usize)>,
+    /// Páginas físicas totais entregues pelo backend.
+    pages: usize,
+    /// Bytes físicos totais (n * 64 KiB).
+    bytes: u64,
+}
+
+static XA_LEDGER: std::sync::LazyLock<Mutex<XaLedger>> = std::sync::LazyLock::new(|| {
+    Mutex::new(XaLedger {
+        batches: Vec::new(),
+        pages: 0,
+        bytes: 0,
+    })
+});
+
+/// Uma linha por lote físico, para o log de boot do knob.
+fn xa_log_batch(flags: u64, n: usize) {
+    let mut ledger = XA_LEDGER.lock().unwrap_or_else(|e| e.into_inner());
+    let first = ledger
+        .batches
+        .last()
+        .map(|&(f, m)| f + m)
+        .unwrap_or(0x10_0000);
+    ledger.batches.push((first, n));
+    ledger.pages += n;
+    ledger.bytes += n as u64 * PAGE as u64;
+    tracing::info!(
+        flags = format_args!("{flags:#x}"),
+        pages = n,
+        mib = n * PAGE >> 20,
+        total_mib = ledger.bytes >> 20,
+        "xa backend: physical pages allocated into the abstractor ledger"
+    );
+}
+
+/// Estatísticas do ledger para o log periódico e para o teste de integração.
+pub fn xa_ledger_stats() -> (usize, u64) {
+    let ledger = XA_LEDGER.lock().unwrap_or_else(|e| e.into_inner());
+    (ledger.pages, ledger.bytes)
+}
+// =====================================================================
+
 /// `count` is in and out (pages wanted, pages given); all or nothing here.
 pub extern "system" fn XMemAllocatePhysicalPages(
     flags: u64,
@@ -808,6 +878,13 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
         return 0;
     };
+    // XAbstractor backend: mesmo mecanismo de section do VODKA (as views
+    // de `XMemMapPhysicalPages` dependem dele), mas o lote é REGISTRADO no
+    // ledger do Abstrator — a existência do dado passa a ser nossa, e os
+    // degraus seguintes ligam o broker de residência sobre estes lotes.
+    if xa_backend() {
+        xa_log_batch(flags, n);
+    }
     // A pagefile-backed section of `size` bytes, committed whole. Under
     // Wine it is a sparse file, free until touched; on Windows it is
     // charged to the commit limit at once, and the title asks for 6.1 GiB
@@ -2242,5 +2319,28 @@ mod default_allocator_tests {
     fn an_allocation_whose_registration_fails_is_null() {
         let block = alloc_default(1000, 0, |_, _| false);
         assert!(block.is_null());
+    }
+}
+
+#[cfg(test)]
+mod xa_tests {
+    use super::*;
+
+    /// O ledger registra lotes quando o knob está ativo (teste com o env
+    /// setado antes do primeiro uso — OnceLock).
+    #[test]
+    #[ignore = "roda com: LARP_MEM_BACKEND=xa cargo test -p larp-hle xa_"]
+    fn xa_backend_ledger_records_batches() {
+        // Com o knob ativo, um lote físico passa pelo ledger.
+        let mut count = 16usize;
+        let mut pages = [0usize; 16];
+        let ok = XMemAllocatePhysicalPages(0x3000_0000, &mut count, pages.as_mut_ptr());
+        assert_eq!(ok, 1, "alocação física deve funcionar");
+        let (total_pages, total_bytes) = xa_ledger_stats();
+        assert!(total_pages >= 16, "ledger registrou o lote");
+        assert!(total_bytes >= 16 * 64 * 1024);
+        // Libera (o caminho dele continua intacto).
+        let freed = XMemFreePhysicalPages(16, pages.as_ptr());
+        assert_eq!(freed, 1);
     }
 }

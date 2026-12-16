@@ -100,7 +100,10 @@ impl Opt {
                 let scale = larp_gpu::dlss::default_scale(crate::console::current());
                 format!("default ({})", self.number(f64::from(scale)))
             }
-            None if let Some(ours) = self.def.target.layer_default() => format!("default ({ours})"),
+            None if matches!(self.def.target.layer_default(), Some(_)) => {
+                let ours = self.def.target.layer_default().unwrap();
+                format!("default ({ours})")
+            }
             None => match self.title {
                 Some(v) => format!("title ({})", self.number(v)),
                 None => "title".to_owned(),
