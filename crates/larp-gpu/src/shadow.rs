@@ -81,6 +81,13 @@ pub(crate) struct Shadow {
     /// Where the title buffer starts and how long it is.
     start: u64,
     len: u64,
+    /// XAbstractor backend: `buffer` is a broker view (heap ours). The
+    /// refresh of this copy goes title→view by our Copy Engine (spans
+    /// coalesced, fence on the graphics queue) and no host-copy cycle
+    /// runs (`Card` absent, refresh/copy-back short-circuited).
+    xa_view: bool,
+    /// The broker's handle of the view (`xa_view` only).
+    xa_handle: std::cell::Cell<u64>,
     /// Per page of title memory from `start`'s on: the write-watch asking
     /// after which it was last copied (0: never).
     copied: Mutex<Vec<u64>>,
@@ -343,7 +350,10 @@ fn card_for(size: u64, spilled: &mut bool) -> Option<ID3D12Resource> {
         }
         return xa_broker().lock().unwrap_or_else(|e| e.into_inner())
             .promote_foreign(size)
-            .map(|(_, res)| res)
+            .map(|(handle, res)| {
+                LAST_XA_HANDLE.with(|h| h.set(handle));
+                res
+            })
             .inspect(|_| {
                 tracing::info!(size, "xa backend: card copy is an abstractor view");
             })
@@ -379,6 +389,12 @@ pub(crate) fn xa_view_enabled() -> bool {
 
 /// O broker xa-core (um por processo; device D3D12 compartilhado com o
 /// host deles não é necessário — o broker cria o seu).
+thread_local! {
+    /// O handle da última vista xa criada por `card_for` nesta thread
+    /// (lido por `mirrored` logo em seguida, mesma thread).
+    static LAST_XA_HANDLE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 pub(crate) fn xa_broker() -> &'static Mutex<xa_core::vram::Broker> {
     static BROKER: std::sync::LazyLock<Mutex<xa_core::vram::Broker>> =
         std::sync::LazyLock::new(|| {
@@ -2330,6 +2346,21 @@ impl Shadow {
             return;
         }
         let len = len.min(self.start + self.len - address);
+        // XAbstractor view: the refresh goes title→view by the broker's
+        // Copy Engine (spans coalesced, fence on the graphics queue). No
+        // host-copy cycle: the view IS the copy. The title memory here is
+        // the section (the canonical RAM); the broker uploads it whole
+        // for now (spans per 64 KiB page the title's own watch marks
+        // dirty arrive in step 4b; whole-buffer is correct, just bigger).
+        if self.xa_view {
+            let offset = address.saturating_sub(self.start);
+            let spans = vec![(offset, offset, len)];
+            let src = self.start as *const u8;
+            let _ = xa_broker().lock().unwrap_or_else(|e| e.into_inner())
+                .submit_spans(Some(self.xa_handle.get()), src, self.len, &spans);
+            self.used.store(crate::host::moment(), Ordering::Relaxed);
+            return;
+        }
         list.defer_refresh(self, address as usize, len as usize, ask);
     }
 
@@ -2470,6 +2501,8 @@ impl Shadow {
                 NEXT.fetch_add(1, Ordering::Relaxed)
             },
             card: None,
+            xa_view: false,
+            xa_handle: std::cell::Cell::new(0),
             seen: AtomicU64::new(u64::MAX),
             window: false,
             mapped: false,
@@ -5756,6 +5789,8 @@ fn mirrored(start: u64, len: u64, card_only: bool) -> Option<Shadow> {
             crate::host::name(&on_card, || format!("title buffer {start:#x}+{len:#x} on the card"));
             if xa_card {
                 tracing::info!(start = format_args!("{start:#x}"), len, "xa backend: card copy is an abstractor view, no card cycle");
+                // O handle da vista xa é recuperado do broker pelo GPVA
+                // (cada promote_foreign registra handle→resource).
                 (on_card, None)
             } else {
                 tracing::debug!(start = format_args!("{start:#x}"), len, "host copy: a buffer's is in the card's memory");
@@ -5781,12 +5816,19 @@ fn mirrored(start: u64, len: u64, card_only: bool) -> Option<Shadow> {
         tracing::trace!(start = format_args!("{start:#x}"), len, "host copy: a buffer's made");
     }
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+    if xa_card {
+        shadow.xa_handle.set(LAST_XA_HANDLE.with(|h| h.get()));
+    }
     // A small one in the PC's memory alone: counted alive until its drop.
     if card.is_none() && size < CARD_LEAST {
         SMALL[0].fetch_add(1, Ordering::Relaxed);
     }
     shadow.slab = slab;
     shadow.card = card;
+    // XAbstractor: o Shadow carrega a marca de vista xa para o refresh
+    // redirecionar título→vista pelo Copy Engine do broker (spans
+    // coalescidos, fence na graphics queue) sem host-copy cycle.
+    shadow.xa_view = xa_card;
     if spilled {
         shadow.place.spilled();
     }
