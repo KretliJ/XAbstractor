@@ -1,13 +1,14 @@
-//! xa-core: o Abstrator.
+//! xa-core: the Abstrator.
 //!
-//! Camada entre o jogo (cliente) e o Windows que separa EXISTIR de SER USADO:
-//! - Todo dado nasce em RAM commit (o Windows vê um processo ordinário;
-//!   ordem de alocação que "faz sentido para o SO").
-//! - Residência em VRAM é uma vista derivada, reversível e não-destrutiva:
-//!   promoção cria a vista (upload DMA), demolição descarta a vista (o dado
-//!   canônico na RAM permanece intacto — eviction = descarte de cache).
+//! Layer between the game (client) and Windows that separates EXISTING from
+//! BEING USED:
+//! - Every piece of data is born in commit RAM (Windows sees an ordinary
+//!   process; allocation order that "makes sense to the OS").
+//! - Residency in VRAM is a derived, reversible, non-destructive view:
+//!   promotion creates the view (DMA upload), demolition discards the view
+//!   (the canonical data in RAM remains intact — eviction = cache discard).
 //!
-//! O ledger é a única estrutura de dados nova do sistema.
+//! The ledger is the only new data structure in the system.
 
 pub mod convert;
 pub mod ram;
@@ -17,56 +18,56 @@ pub mod vram;
 use std::collections::HashMap;
 use windows::core;
 
-/// Autoria de uma alocação — classificada de graça no call-site pelo shim.
-/// Define o destino canônico do dado:
-/// - `Cpu`: payload de streaming/scripts/física → canônico na RAM;
-///   VRAM guarda só a vista em uso.
-/// - `Gpu`: render targets, buffers de sim → canônico na VRAM.
+/// Authorship of an allocation — classified for free at the call-site by
+/// the shim. Defines the canonical destination of the data:
+/// - `Cpu`: streaming/scripts/physics payload → canonical in RAM;
+///   VRAM holds only the view in use.
+/// - `Gpu`: render targets, simulation buffers → canonical in VRAM.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Author {
     Cpu,
     Gpu,
 }
 
-/// Região "física do console" declarada no AllocPhysical (o jogo declara
-/// a política; a HAL nunca infere).
+/// "Console physical" region declared at AllocPhysical (the game declares
+/// the policy; the HAL never infers).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Region {
-    /// Análogo GPU-optimal (10 GB no Series X / 5 GB no Series S).
+    /// GPU-optimal analogue (10 GB on Series X / 5 GB on Series S).
     GpuOptimal,
-    /// Análogo CPU-optimal (3.5 GB no X / 2.5 GB no S).
+    /// CPU-optimal analogue (3.5 GB on X / 2.5 GB on S).
     CpuOptimal,
 }
 
-/// Estado de residência de uma alocação no ciclo de vida da vista.
+/// Residency state of an allocation over the view's life cycle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Residency {
-    /// Só o canônico existe (RAM para Cpu-authored).
+    /// Only the canonical exists (RAM for Cpu-authored).
     CanonicalOnly,
-    /// Vista em VRAM ativa (o upload foi feito).
+    /// Active view in VRAM (the upload has been done).
     Promoted,
 }
 
-/// Uma entrada do ledger: uma alocação do cliente.
+/// A ledger entry: one client allocation.
 #[derive(Debug)]
 pub struct Alloc {
     pub id: AllocId,
     pub region: Region,
     pub author: Author,
     pub size: u64,
-    /// Endereço virtual flat devolvido ao cliente (RAM backing).
+    /// Flat virtual address handed back to the client (RAM backing).
     pub va: *mut u8,
-    /// Handle da vista em VRAM, se promovida.
+    /// Handle of the view in VRAM, if promoted.
     pub vram_view: Option<vram::ViewHandle>,
     pub state: Residency,
-    /// LRU: último tick em que a vista foi usada.
+    /// LRU: last tick in which the view was used.
     pub last_use: u64,
 }
 
 pub type AllocId = u64;
 
-/// Erros do Abstrator. `TitleBug` é o beco sem saída honesto: touch de
-/// não-residente no bind é bug do título, nunca um pager silencioso.
+/// Abstrator errors. `TitleBug` is the honest dead end: touching a
+/// non-resident allocation at bind time is a title bug, never a silent pager.
 #[derive(Debug)]
 pub enum XaError {
     OutOfRam,
@@ -83,19 +84,19 @@ impl From<core::Error> for XaError {
 
 pub type XaResult<T> = Result<T, XaError>;
 
-/// O Abstrator: ledger + router + broker de promoção.
+/// The Abstrator: ledger + router + promotion broker.
 pub struct Abstractor {
     ledger: HashMap<AllocId, Alloc>,
     next_id: AllocId,
-    /// Broker de residência (dono do device D3D12 e das heaps).
+    /// Residency broker (owner of the D3D12 device and the heaps).
     broker: vram::Broker,
-    /// Router CPU/DMA (pedágio PCIe vs L1/L2).
+    /// CPU/DMA router (PCIe toll vs L1/L2).
     pub router: router::Router,
-    /// Spans sujos pendentes por alocação (reparo coalescido em flush).
+    /// Pending dirty spans per allocation (coalesced repair at flush).
     dirty: HashMap<AllocId, Vec<(u64, u64)>>,
-    /// Contador de ticks para LRU.
+    /// Tick counter for LRU.
     tick: u64,
-    /// Estatísticas acumuladas para o relatório do teste.
+    /// Accumulated statistics for the test report.
     pub stats: Stats,
 }
 
@@ -106,16 +107,16 @@ pub struct Stats {
     pub promotes: u64,
     pub demotes: u64,
     pub promote_bytes: u64,
-    /// Bytes tocados na RAM via cliente (proxie de atividade).
+    /// Bytes touched in RAM via the client (activity proxy).
     pub ram_touched: u64,
-    /// Espans fundidos pelo coalescing (economia de chamadas de cópia).
+    /// Spans merged by coalescing (savings in copy calls).
     pub spans_merged: u64,
-    /// Verificações byte a byte de conteúdo (canônico sobrevive).
+    /// Byte-by-byte content verifications (canonical survives).
     pub content_verifications: u64,
 }
 
 impl Abstractor {
-    /// Cria o Abstrator (device D3D12 + heaps dentro do orçamento DXGI).
+    /// Creates the Abstrator (D3D12 device + heaps within the DXGI budget).
     pub fn new() -> XaResult<Self> {
         Ok(Self {
             ledger: HashMap::new(),
@@ -128,8 +129,8 @@ impl Abstractor {
         })
     }
 
-    /// Aloca: nasce em RAM commit. O cliente recebe um VA flat e um id.
-    /// Nenhuma VRAM é tocada. Esta é a separação existir/ser usado.
+    /// Allocates: born in commit RAM. The client receives a flat VA and an
+    /// id. No VRAM is touched. This is the exists/being-used separation.
     pub fn alloc(
         &mut self,
         region: Region,
@@ -156,7 +157,7 @@ impl Abstractor {
         Ok((id, va))
     }
 
-    /// Libera: destrói qualquer vista pendente e descommita a RAM.
+    /// Frees: destroys any pending view and decommits the RAM.
     pub fn free(&mut self, id: AllocId) -> XaResult<()> {
         let a = self.ledger.remove(&id).ok_or(XaError::TitleBug(id))?;
         if let Some(view) = a.vram_view {
@@ -168,19 +169,19 @@ impl Abstractor {
         Ok(())
     }
 
-    /// Promoção: cria a vista em VRAM e agenda o upload do canônico.
-    /// Assíncrono: o Copy Engine executa; a Graphics Queue espera a fence
-    /// em hardware. A CPU NÃO espera (zero stall) — o produto do DMA é
-    /// registrado como promessa no ledger.
+    /// Promotion: creates the view in VRAM and schedules the canonical upload.
+    /// Asynchronous: the Copy Engine executes; the Graphics Queue waits on
+    /// the fence in hardware. The CPU does NOT wait (zero stall) — the DMA
+    /// product is registered as a promise in the ledger.
     pub fn promote(&mut self, id: AllocId) -> XaResult<()> {
         let (va, size, existing_view) = {
             let a = self.ledger.get(&id).ok_or(XaError::TitleBug(id))?;
             if a.state == Residency::Promoted {
-                return Ok(()); // idempotente
+                return Ok(()); // idempotent
             }
             (a.va, a.size, a.vram_view)
         };
-        // Spans: alocação inteira como um único span (caminho frio).
+        // Spans: the whole allocation as a single span (cold path).
         let (view, _fence) = self.broker.submit_spans(
             existing_view,
             va as *const u8,
@@ -196,10 +197,10 @@ impl Abstractor {
         Ok(())
     }
 
-    /// Re-upload assíncrono dos intervalos sujos (coalescing inclusivo):
-    /// funde intervalos contíguos/próximos antes de submeter — uma rajada
-    /// de DMA saturando o barramento por microssegundos em vez de N submits
-    /// picotados. `ranges`: (offset, len) relativos à alocação.
+    /// Asynchronous re-upload of dirty ranges (inclusive coalescing):
+    /// merges contiguous/nearby ranges before submitting — one DMA burst
+    /// saturating the bus for microseconds instead of N chopped-up submits.
+    /// `ranges`: (offset, len) relative to the allocation.
     pub fn promote_dirty(&mut self, id: AllocId, mut ranges: Vec<(u64, u64)>) -> XaResult<()> {
         if ranges.is_empty() {
             return Ok(());
@@ -208,7 +209,7 @@ impl Abstractor {
             let a = self.ledger.get(&id).ok_or(XaError::TitleBug(id))?;
             (a.va, a.size, a.vram_view)
         };
-        // Garante promoção prévia (vista tem de existir para spans parciais).
+        // Guarantees prior promotion (the view must exist for partial spans).
         let view = match existing_view {
             Some(v) => v,
             None => {
@@ -221,7 +222,7 @@ impl Abstractor {
             }
         };
 
-        // Coalescing: ordena, funde se gap < COALESCE_GAP.
+        // Coalescing: sort, merge if gap < COALESCE_GAP.
         const COALESCE_GAP: u64 = 4096;
         ranges.sort_by_key(|&(off, _)| off);
         let mut spans: Vec<(u64, u64, u64)> = Vec::new();
@@ -238,7 +239,7 @@ impl Abstractor {
                     last.2 = end_new.max(end_old) - last.0;
                     merged += 1;
                 }
-                _ => spans.push((off, off, len)), // (src_off=dst_off: buffer linear)
+                _ => spans.push((off, off, len)), // (src_off=dst_off: linear buffer)
             }
         }
         self.stats.ram_touched += spans.iter().map(|s| s.2).sum::<u64>();
@@ -248,8 +249,8 @@ impl Abstractor {
         Ok(())
     }
 
-    /// Demolição: descarta a vista. O canônico na RAM sobrevive — eviction
-    /// vira descarte de cache, custo ~zero, sem cópia de volta.
+    /// Demolition: discards the view. The canonical in RAM survives —
+    /// eviction becomes cache discard, ~zero cost, no copy back.
     pub fn demote(&mut self, id: AllocId) -> XaResult<()> {
         let a = self.ledger.get_mut(&id).ok_or(XaError::TitleBug(id))?;
         if let Some(view) = a.vram_view.take() {
@@ -260,8 +261,8 @@ impl Abstractor {
         Ok(())
     }
 
-    /// Toque de uso (o broker do translator chamaria isto por descritor
-    /// no bind): registra LRU e garante promoção.
+    /// Use touch (the translator broker would call this per descriptor at
+    /// bind time): records LRU and guarantees promotion.
     pub fn touch(&mut self, id: AllocId) -> XaResult<()> {
         self.tick += 1;
         let needs = {
@@ -276,7 +277,8 @@ impl Abstractor {
         Ok(())
     }
 
-    /// Eviction LRU: derruba as vistas menos usadas até liberar `bytes`.
+    /// LRU eviction: tears down the least-recently-used views until `bytes`
+    /// are freed.
     pub fn evict_lru(&mut self, bytes_needed: u64) -> XaResult<u64> {
         let mut freed = 0u64;
         let mut cands: Vec<(u64, AllocId)> = self
@@ -297,19 +299,21 @@ impl Abstractor {
         Ok(freed)
     }
 
-    /// O cliente escreveu no canônico (a vista fica STALE — no produto o
-    /// shim re-promoveria via WriteWatch escopado; no teste, re-promoção manual).
+    /// The client wrote to the canonical (the view goes STALE — in the
+    /// product the shim would re-promote via scoped WriteWatch; in the
+    /// test, manual re-promotion).
     pub fn notify_ram_write(&mut self, bytes: u64) {
         self.stats.ram_touched += bytes;
     }
 
-    /// Acesso do tipo "a call original pediria VRAM" — o Router decide:
-    /// - pequena/low-arith/readback imediato → CPU opera no canônico (que
-    ///   já está na RAM, zero barramento) e marca o span como sujo;
-    /// - rajada grande sem retorno → o caminho DMA do broker.
-    /// `op` recebe o ponteiro do canônico e devolve true se a operação
-    /// escreveu (ex.: SIMD de incremento, filtro, comparação).
-    /// Zero stalls: nada aqui espera a GPU.
+    /// Access of the kind "the original call would ask for VRAM" — the
+    /// Router decides:
+    /// - small/low-arith/immediate readback → CPU operates on the canonical
+    ///   (which is already in RAM, zero bus) and marks the span as dirty;
+    /// - large burst with no return → the broker's DMA path.
+    /// `op` receives the canonical pointer and returns true if the
+    /// operation wrote (e.g. increment SIMD, filter, comparison).
+    /// Zero stalls: nothing here waits on the GPU.
     pub fn routed_access<R>(
         &mut self,
         id: AllocId,
@@ -325,17 +329,18 @@ impl Abstractor {
         let route = self.router.route(len, needs_result_now);
         match route {
             router::Route::Cpu => {
-                // Operação direto na fonte (L1/L2 quente), sem barramento.
+                // Operation directly at the source (hot L1/L2), no bus.
                 let r = op(unsafe { va.add(offset as usize) }, len);
                 self.dirty.entry(id).or_default().push((offset, len));
                 self.stats.ram_touched += len;
                 Ok((Some(r), route))
             }
             router::Route::Dma => {
-                // Rajada grande: DMA é o transporte certo. No MVP, a escrita
-                // do lado CPU ainda acontece no canônico + promote_dirty
-                // (o dado AUTORIZADO a morar na VRAM com retorno zero é o
-                // caso Author::Gpu, tratado no caminho do translator).
+                // Large burst: DMA is the right transport. In the MVP, the
+                // CPU-side write still happens on the canonical +
+                // promote_dirty (data AUTHORIZED to live in VRAM with zero
+                // return is the Author::Gpu case, handled in the
+                // translator path).
                 let r = op(unsafe { va.add(offset as usize) }, len);
                 self.dirty.entry(id).or_default().push((offset, len));
                 self.stats.ram_touched += len;
@@ -344,8 +349,9 @@ impl Abstractor {
         }
     }
 
-    /// Flush dos spans sujos: coalescing + submit assíncrono ao Copy Engine
-    /// (fence na Graphics queue; CPU não espera). Chamar no fim do frame.
+    /// Flush of the dirty spans: coalescing + asynchronous submit to the
+    /// Copy Engine (fence on the Graphics queue; the CPU does not wait).
+    /// Call at the end of the frame.
     pub fn flush_dirty(&mut self) -> XaResult<usize> {
         let ids: Vec<AllocId> = self.dirty.keys().copied().collect();
         let mut n_spans = 0;
@@ -357,7 +363,7 @@ impl Abstractor {
         Ok(n_spans)
     }
 
-    /// Lê a vista de volta para `dst` (verificação DMA inversa do teste).
+    /// Reads the view back into `dst` (the test's inverse DMA verification).
     pub fn readback_view(&mut self, id: AllocId, dst: *mut u8) -> XaResult<()> {
         let a = self.ledger.get(&id).ok_or(XaError::TitleBug(id))?;
         let view = a.vram_view.ok_or(XaError::TitleBug(id))?;
@@ -366,7 +372,7 @@ impl Abstractor {
         Ok(())
     }
 
-    /// O canônico ainda contém o padrão? (existir sobrevive à demolição)
+    /// Does the canonical still contain the pattern? (existing survives demolition)
     pub fn verify_canonical(&self, id: AllocId, check: &dyn Fn(*const u8, u64) -> bool) -> XaResult<bool> {
         let a = self.ledger.get(&id).ok_or(XaError::TitleBug(id))?;
         Ok(check(a.va as *const u8, a.size))
@@ -380,12 +386,12 @@ impl Abstractor {
         self.broker.views_active()
     }
 
-    /// Orçamento de VRAM visto pelo broker (bytes, 85% do DXGI).
+    /// VRAM budget as seen by the broker (bytes, 85% of DXGI).
     pub fn vram_budget(&self) -> u64 {
         self.broker.budget_cap()
     }
 
-    /// Estatísticas do caminho assíncrono (submissões, cópias, stalls).
+    /// Statistics of the asynchronous path (submits, copies, stalls).
     pub fn async_stats(&self) -> &vram::AsyncStats {
         &self.broker.async_stats
     }
@@ -404,11 +410,11 @@ impl Drop for Abstractor {
 mod tests {
     use super::*;
 
-    // ===== Testes puros (sem device D3D12) =====
+    // ===== Pure tests (no D3D12 device) =====
 
-    // O ledger precisa ser exercível sem GPU para CI; os testes abaixo
-    // constroem entradas direto no mapa (mesma semântica do alloc real
-    // para região/autor/estado).
+    // The ledger must be exercisable without a GPU for CI; the tests below
+    // build entries directly in the map (same semantics as a real alloc
+    // for region/author/state).
 
     fn entry(id: u64, size: u64, state: Residency, last_use: u64) -> Alloc {
         Alloc {
@@ -441,11 +447,11 @@ mod tests {
         assert!(matches!(x, XaError::WindowsError(_)));
     }
 
-    // ===== Eviction LRU (lógica pura via estrutura do ledger) =====
+    // ===== LRU eviction (pure logic via the ledger structure) =====
 
     #[test]
     fn lru_order_matters_in_candidates() {
-        // A ordenação do evict_lru é por (last_use, id): menor primeiro.
+        // evict_lru's ordering is by (last_use, id): smallest first.
         let mut cands: Vec<(u64, u64)> = vec![
             (10, 3), // (last_use, id)
             (5, 1),
@@ -456,10 +462,11 @@ mod tests {
         assert_eq!(cands, vec![(5, 1), (7, 4), (10, 2), (10, 3)]);
     }
 
-    // ===== Coalescing do promote_dirty (lógica extraída) =====
+    // ===== promote_dirty coalescing (extracted logic) =====
 
-    /// Réplica da lógica de coalescing de `promote_dirty` para teste puro.
-    /// (A função real opera sobre o ledger; a semântica de fusão é esta.)
+    /// Replica of `promote_dirty`'s coalescing logic for pure testing.
+    /// (The real function operates over the ledger; the merge semantics
+    /// are these.)
     fn coalesce(mut ranges: Vec<(u64, u64)>, size: u64, gap: u64) -> Vec<(u64, u64, u64)> {
         ranges.sort_by_key(|&(off, _)| off);
         let mut spans: Vec<(u64, u64, u64)> = Vec::new();
@@ -482,7 +489,7 @@ mod tests {
 
     #[test]
     fn coalesce_fuses_nearby_spans() {
-        // 400 spans de 64 B com gaps de 8 B → 1 span.
+        // 400 spans of 64 B with 8 B gaps → 1 span.
         let small = 64u64;
         let n = 400u64;
         let window = 32768u64;
@@ -490,22 +497,22 @@ mod tests {
             .map(|k| ((k * small) % (window - small), small))
             .collect();
         let spans = coalesce(ranges, 1 << 20, 4096);
-        assert_eq!(spans.len(), 1, "janela próxima funde em 1");
-        assert_eq!(spans[0].2, 400 * 64, "tamanho cobre todos");
+        assert_eq!(spans.len(), 1, "nearby window merges into 1");
+        assert_eq!(spans[0].2, 400 * 64, "size covers all");
     }
 
     #[test]
     fn coalesce_keeps_distant_spans_separate() {
-        // Gaps de 16 KiB (>= 4 KiB): nada funde.
+        // Gaps of 16 KiB (>= 4 KiB): nothing merges.
         let small = 64u64;
         let ranges: Vec<(u64, u64)> = (0..50u64).map(|k| (k * 16384, small)).collect();
         let spans = coalesce(ranges, 1 << 20, 4096);
-        assert_eq!(spans.len(), 50, "distantes ficam separados");
+        assert_eq!(spans.len(), 50, "distant ones stay separate");
     }
 
     #[test]
     fn coalesce_respects_gap_threshold() {
-        // Gap de 4095 funde; 4096 também (<=); 4097 não.
+        // Gap of 4095 merges; 4096 also does (<=); 4097 does not.
         let ranges = vec![(0, 64), (64 + 4095, 64)];
         assert_eq!(coalesce(ranges.clone(), 1 << 20, 4096).len(), 1);
         let ranges = vec![(0, 64), (64 + 4096, 64)];
@@ -516,31 +523,31 @@ mod tests {
 
     #[test]
     fn coalesce_clamps_overflow() {
-        // Span que ultrapassa o tamanho é clampado.
+        // Span exceeding the size is clamped.
         let spans = coalesce(vec![(1 << 20, 4096)], 1 << 20, 4096);
-        assert!(spans.is_empty(), "offset == size clampou para len 0");
+        assert!(spans.is_empty(), "offset == size clamped to len 0");
         let spans = coalesce(vec![((1 << 20) - 100, 5000)], 1 << 20, 4096);
         assert_eq!(spans.len(), 1);
-        assert_eq!(spans[0].2, 100, "clamp no fim da alocação");
+        assert_eq!(spans[0].2, 100, "clamped at the end of the allocation");
     }
 
     #[test]
     fn coalesce_sorts_unordered_input() {
-        // Entrada fora de ordem: a fusão é por proximidade, não por ordem.
-        // Spans em 0, 4096 e 8192 com len 64: gaps de 4032 e 4032 — ambos
-        // < 4096, então a cadeia inteira funde em 1 span.
+        // Out-of-order input: merging is by proximity, not by order.
+        // Spans at 0, 4096 and 8192 with len 64: gaps of 4032 and 4032 — both
+        // < 4096, so the whole chain merges into 1 span.
         let ranges = vec![(4096, 64), (0, 64), (8192, 64)];
         let spans = coalesce(ranges, 1 << 20, 4096);
-        assert_eq!(spans.len(), 1, "cadeia de gaps < limite funde em cadeia");
+        assert_eq!(spans.len(), 1, "chain of gaps < threshold merges as a chain");
         assert_eq!(spans[0].0, 0);
         assert_eq!(spans[0].2, 8192 + 64);
     }
 
     #[test]
     fn coalesce_chain_breaks_when_gap_exceeds() {
-        // Cadeia funde até o primeiro gap >= limite: 0, 4096, 8192+256.
-        // [0,64) e [4096,..): gap 4032 < 4096 funde. [4160,..) e [8448,..):
-        // gap 4288 >= 4096 não funde. Total: 2 spans.
+        // Chain merges until the first gap >= threshold: 0, 4096, 8192+256.
+        // [0,64) and [4096,..): gap 4032 < 4096 merges. [4160,..) and [8448,..):
+        // gap 4288 >= 4096 does not merge. Total: 2 spans.
         let ranges = vec![(0, 64), (4096, 64), (8448, 64)];
         let spans = coalesce(ranges, 1 << 20, 4096);
         assert_eq!(spans.len(), 2);
@@ -571,7 +578,7 @@ mod tests {
         assert_eq!(s.content_verifications, 0);
     }
 
-    // ===== Router embutido (o Abstrator nasce com um) =====
+    // ===== Built-in router (the Abstrator is born with one) =====
 
     #[test]
     fn router_default_break_even() {

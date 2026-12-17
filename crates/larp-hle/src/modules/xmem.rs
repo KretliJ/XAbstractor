@@ -807,7 +807,7 @@ fn physical() -> MutexGuard<'static, Physical> {
 // VODKA seguem funcionando sobre a nossa RAM. Zero copyback por
 // construção: nada aqui cria cópia em VRAM.
 
-/// O backend xa está ativo? Lido uma vez (o knob não muda no meio do run).
+/// Is the xa backend on? Read once (the knob never flips mid-run).
 fn xa_backend() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -817,11 +817,11 @@ fn xa_backend() -> bool {
     })
 }
 
-/// O ledger do Abstrator, preenchido pelos lotes físicos do título.
-/// (xa-core completo entra no degrau 3; aqui só o registro de existência
-/// e as estatísticas — o broker de VRAM não é tocado neste degrau.)
+/// The abstractor's ledger, filled by the title's physical batches.
+/// (Full xa-core lands in step 3; here only the existence recording and
+/// the statistics - the VRAM broker is not touched in this step.)
 struct XaLedger {
-    /// (primeira_página, n_páginas) por lote, em ordem de alocação.
+    /// (first page, page count) per batch, in allocation order.
     batches: Vec<(usize, usize)>,
     /// Páginas físicas totais entregues pelo backend.
     pages: usize,
@@ -857,7 +857,7 @@ fn xa_log_batch(flags: u64, n: usize) {
     );
 }
 
-/// Estatísticas do ledger para o log periódico e para o teste de integração.
+/// Ledger statistics for the periodic log and the integration test.
 pub fn xa_ledger_stats() -> (usize, u64) {
     let ledger = XA_LEDGER.lock().unwrap_or_else(|e| e.into_inner());
     (ledger.pages, ledger.bytes)
@@ -878,10 +878,10 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
         return 0;
     };
-    // XAbstractor backend: mesmo mecanismo de section do VODKA (as views
-    // de `XMemMapPhysicalPages` dependem dele), mas o lote é REGISTRADO no
-    // ledger do Abstrator — a existência do dado passa a ser nossa, e os
-    // degraus seguintes ligam o broker de residência sobre estes lotes.
+    // XAbstractor backend: same section mechanism as upstream (the views
+    // of `XMemMapPhysicalPages` depend on it), but the batch is RECORDED
+    // in the abstractor's ledger - the data's existence becomes ours, and
+    // later steps switch the residency broker on over these batches.
     if xa_backend() {
         xa_log_batch(flags, n);
     }
@@ -1748,9 +1748,9 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
             "title memory: the title asked how much it uses"
         );
     }
-    // XAbstractor backend: a nossa linha de diagnóstico, pendurada na
-    // cadência de pergunta do título (o título pergunta seguido; a cada
-    // 1.024 perguntas uma linha nossa sai — e a primeira pergunta já loga).
+    // XAbstractor backend: our diagnostics line, hung on the title's
+    // query cadence (the title asks often; every 1,024th ask emits one of
+    // our lines - and the first ask logs too).
     if xa_backend() {
         static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let said = SAID.fetch_add(1, Ordering::Relaxed);
@@ -2349,12 +2349,12 @@ mod default_allocator_tests {
 mod xa_tests {
     use super::*;
 
-    /// O ledger registra lotes quando o knob está ativo (teste com o env
-    /// setado antes do primeiro uso — OnceLock).
+    /// The ledger records batches when the knob is on (run with the env
+    /// set before the first use - OnceLock).
     #[test]
     #[ignore = "roda com: LARP_MEM_BACKEND=xa cargo test -p larp-hle xa_"]
     fn xa_backend_ledger_records_batches() {
-        // Com o knob ativo, um lote físico passa pelo ledger.
+        // With the knob on, one physical batch passes through the ledger.
         let mut count = 16usize;
         let mut pages = [0usize; 16];
         let ok = XMemAllocatePhysicalPages(0x3000_0000, &mut count, pages.as_mut_ptr());
@@ -2362,7 +2362,7 @@ mod xa_tests {
         let (total_pages, total_bytes) = xa_ledger_stats();
         assert!(total_pages >= 16, "ledger registrou o lote");
         assert!(total_bytes >= 16 * 64 * 1024);
-        // Libera (o caminho dele continua intacto).
+        // Free (their path stays untouched).
         let freed = XMemFreePhysicalPages(16, pages.as_ptr());
         assert_eq!(freed, 1);
     }

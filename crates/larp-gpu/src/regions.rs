@@ -1188,7 +1188,9 @@ pub(crate) fn log_pool(textures: &[(usize, usize, u64)], all: &[(usize, usize, u
             }
         }
     };
-    tracing::debug!(
+    // XAbstractor: promoted to info — the alias pool's layout is what the
+    // CONVERT inventory needs (which reservations hold which volumes).
+    tracing::info!(
         "memory of the alias pool: reserved {} ({:.1} MiB); host copies of buffers in it {} {:.1} MiB, of windows \
          outside buffers {} {:.1} MiB, of textures {} {:.1} MiB ({:.1} MiB of title memory); {pages}",
         pool.iter().map(|&(s, e)| format!("{s:#x}+{:#x}", e - s)).collect::<Vec<_>>().join(", "),

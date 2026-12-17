@@ -14500,6 +14500,13 @@ impl HostList {
         if self.has_dirty(DIRTY_CARD_CLOSED) {
             self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
+        // XAbstractor: coalesce runs of consecutive `Step::Copy` whose
+        // destinations AND sources are contiguous (the title's 4k small
+        // copies a frame become few big memcpys). Never crosses other
+        // steps: Refresh/Fill/GpuWrite order against copies matters.
+        if crate::shadow::xa_view_enabled() {
+            xa_coalesce_copies(&mut self.deferred().copies);
+        }
         for step in &self.deferred().copies {
             // The profiler's zone of the step, by kind (fine zones).
             let _zone = if larp_tracy::fine() {
@@ -19947,5 +19954,101 @@ mod removal_report_tests {
         assert_eq!(plane_range(partial, shape), Some(partial));
         assert_eq!(plane_range(crate::barriers::WHOLE, shape), Some([0, 4, 0, 3, 0, 2]));
         assert_eq!(plane_range([3, 2, 0, 1, 0, 1], shape), None);
+    }
+}
+
+/// XAbstractor: fuse maximal runs of consecutive `Step::Copy` whose
+/// destinations and sources are both contiguous — the title's thousands of
+/// small `copy_buffer_region` calls a frame become few big memcpys. Order
+/// with other steps is preserved (only adjacent copies fuse).
+fn xa_coalesce_copies(steps: &mut Vec<Step>) {
+    let mut out: Vec<Step> = Vec::with_capacity(steps.len());
+    for step in steps.drain(..) {
+        let fused = match out.last() {
+            Some(Step::Copy(prev_dst, prev_src, prev_len, prev_made)) => match &step {
+                Step::Copy(next_dst, next_src, next_len, next_made) => {
+                    prev_dst + prev_len == *next_dst
+                        && prev_src + prev_len == *next_src
+                        && prev_made == next_made
+                }
+                _ => false,
+            },
+            _ => false,
+        };
+        match (fused, out.last_mut(), step) {
+            (true, Some(Step::Copy(_, _, prev_len, _)), Step::Copy(_, _, next_len, _)) => {
+                *prev_len += next_len;
+            }
+            (_, _, step) => out.push(step),
+        }
+    }
+    *steps = out;
+}
+
+#[cfg(test)]
+mod xa_coalesce_tests {
+    use super::*;
+
+    fn copy(dst: usize, src: usize, len: usize) -> Step {
+        Step::Copy(dst, src, len, StepFrom::CopyRegion)
+    }
+
+    #[test]
+    fn contiguous_dst_and_src_fuse() {
+        let mut steps = vec![copy(100, 500, 64), copy(164, 564, 64)];
+        xa_coalesce_copies(&mut steps);
+        assert_eq!(steps.len(), 1);
+        match &steps[0] {
+            Step::Copy(dst, src, len, _) => {
+                assert_eq!(*dst, 100);
+                assert_eq!(*src, 500);
+                assert_eq!(*len, 128);
+            }
+            _ => panic!("esperava Step::Copy"),
+        }
+    }
+
+    #[test]
+    fn disjoint_dst_does_not_fuse() {
+        let mut steps = vec![copy(100, 500, 64), copy(300, 564, 64)];
+        xa_coalesce_copies(&mut steps);
+        assert_eq!(steps.len(), 2);
+    }
+
+    #[test]
+    fn non_contiguous_src_does_not_fuse() {
+        // contiguous dst but a hole in src: no fusion (different bytes).
+        let mut steps = vec![copy(100, 500, 64), copy(164, 900, 64)];
+        xa_coalesce_copies(&mut steps);
+        assert_eq!(steps.len(), 2);
+    }
+
+    #[test]
+    fn intervening_step_blocks_fusion() {
+        // A Step::Run between the copies: order matters, no fusion.
+        let run = Step::Run(Box::new(|| {}));
+        let mut steps = vec![copy(100, 500, 64), run, copy(164, 564, 64)];
+        xa_coalesce_copies(&mut steps);
+        assert_eq!(steps.len(), 3);
+    }
+
+    #[test]
+    fn chain_of_three_fuses_into_one() {
+        let mut steps = vec![copy(0, 0, 64), copy(64, 64, 64), copy(128, 128, 64)];
+        xa_coalesce_copies(&mut steps);
+        assert_eq!(steps.len(), 1);
+        match &steps[0] {
+            Step::Copy(_, _, len, _) => assert_eq!(*len, 192),
+            _ => panic!("esperava Step::Copy"),
+        }
+    }
+
+    #[test]
+    fn different_made_does_not_fuse() {
+        let a = Step::Copy(100, 500, 64, StepFrom::CopyRegion);
+        let b = Step::Copy(164, 564, 64, StepFrom::FillTable);
+        let mut steps = vec![a, b];
+        xa_coalesce_copies(&mut steps);
+        assert_eq!(steps.len(), 2);
     }
 }

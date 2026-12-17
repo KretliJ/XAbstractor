@@ -1,12 +1,13 @@
-//! VRAM: heaps D3D12 + recursos colocados — a "vista" derivada.
+//! VRAM: D3D12 heaps + placed resources — the derived "view".
 //!
-//! Caminho assíncrono (o caminho de produção):
-//! - Copy Engine (fila COPY) executa os uploads; a fila GRAPHICS grava
-//!   `Wait(fence, N)` em hardware — a CPU nunca espera o DMA terminar.
-//! - Staging circular com guarda por fence: só há backpressure (espera
-//!   CPU) quando o anel fica exausto — nunca por transferência.
-//! - Buffers decaem para COMMON automaticamente: re-upload parcial não
-//!   precisa de barreira (promoção implícita a COPY_DEST é legal).
+//! Asynchronous path (the production path):
+//! - Copy Engine (COPY queue) executes the uploads; the GRAPHICS queue
+//!   records `Wait(fence, N)` in hardware — the CPU never waits for the
+//!   DMA to finish.
+//! - Circular staging with fence-based guarding: backpressure (CPU wait)
+//!   happens only when the ring is exhausted — never per transfer.
+//! - Buffers decay to COMMON automatically: partial re-upload does not
+//!   need a barrier (implicit promotion to COPY_DEST is legal).
 
 use crate::{XaError, XaResult};
 use windows::Win32::Graphics::Direct3D12::*;
@@ -21,11 +22,11 @@ use std::collections::HashMap;
 
 pub type ViewHandle = u64;
 
-const UPLOAD_HEAP_SIZE: u64 = 64 * 1024 * 1024; // 64 MB de staging circular
-const SLICE_ALIGN: u64 = 64 * 1024; // granularidade de placement do D3D12
-const MAX_COPY_CTXS: usize = 32; // anel de alocadores de command list
+const UPLOAD_HEAP_SIZE: u64 = 64 * 1024 * 1024; // 64 MB circular staging
+const SLICE_ALIGN: u64 = 64 * 1024; // D3D12 placement granularity
+const MAX_COPY_CTXS: usize = 32; // ring of command list allocators
 
-/// Orçamento de VRAM: 85% do que o DXGI reporta.
+/// VRAM budget: 85% of what DXGI reports.
 pub fn vram_budget() -> XaResult<(u64, u64)> {
     unsafe {
         let factory: IDXGIFactory4 =
@@ -38,7 +39,7 @@ pub fn vram_budget() -> XaResult<(u64, u64)> {
     }
 }
 
-/// Uma vista materializada: o placed resource + onde está.
+/// A materialized view: the placed resource + where it lives.
 struct View {
     res: ID3D12Resource,
     #[allow(dead_code)]
@@ -48,19 +49,19 @@ struct View {
     size: u64,
 }
 
-/// Janela de staging em voo: [start, end) aguardando a fence `fence`.
+/// Staging window in flight: [start, end) waiting on fence `fence`.
 struct StagingFlight {
     start: u64,
     end: u64,
     fence: u64,
 }
 
-/// Contexto de gravação COPY: alocador + list, reutilizável quando a fence
-/// da submissão anterior já completou (poll sem bloqueio).
+/// COPY recording context: allocator + list, reusable once the previous
+/// submission's fence has completed (non-blocking poll).
 struct CopyCtx {
     alloc: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList,
-    /// Fence na submissão mais recente (0 = livre).
+    /// Fence on the most recent submission (0 = free).
     submitted_fence: u64,
 }
 
@@ -68,9 +69,9 @@ pub struct Broker {
     device: ID3D12Device,
     heaps: Vec<HeapSlot>,
     views: HashMap<ViewHandle, View>,
-    /// Fila de COPY (Copy Engine) — uploads não competem com draws.
+    /// COPY queue (Copy Engine) — uploads do not compete with draws.
     copy_queue: ID3D12CommandQueue,
-    /// Fila GRAPHICS — recebe os Wait(fence) em hardware.
+    /// GRAPHICS queue — receives the Wait(fence)s in hardware.
     graphics_queue: ID3D12CommandQueue,
     copy_ctxs: Vec<CopyCtx>,
     copy_idx: usize,
@@ -84,17 +85,17 @@ pub struct Broker {
     next_view: ViewHandle,
     budget_cap: u64,
     vram_committed: u64,
-    /// Contadores do caminho assíncrono.
+    /// Counters of the asynchronous path.
     pub async_stats: AsyncStats,
 }
 
 #[derive(Default, Debug, Clone)]
 pub struct AsyncStats {
-    /// Submissões ao Copy Engine (uma por flush/promote).
+    /// Submissions to the Copy Engine (one per flush/promote).
     pub submits: u64,
-    /// CopyBufferRegion gravados (1 por span pós-coalescing).
+    /// CopyBufferRegions recorded (1 per post-coalescing span).
     pub copies_sent: u64,
-    /// Vezes que a CPU esperou (backpressure de anel/allocador).
+    /// Times the CPU waited (ring/allocator backpressure).
     pub cpu_stalls: u64,
 }
 
@@ -130,7 +131,7 @@ impl Broker {
             let copy_queue = mk_queue(D3D12_COMMAND_LIST_TYPE_COPY)?;
             let graphics_queue = mk_queue(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
 
-            // Heap UPLOAD mapeada: CPU escreve, Copy Engine lê.
+            // Mapped UPLOAD heap: CPU writes, Copy Engine reads.
             let up_prop = D3D12_HEAP_PROPERTIES {
                 Type: D3D12_HEAP_TYPE_UPLOAD,
                 ..Default::default()
@@ -189,15 +190,15 @@ impl Broker {
         }
     }
 
-    /// Fence completou `v`? (poll sem bloqueio)
+    /// Has fence `v` completed? (non-blocking poll)
     fn fence_done(&self, v: u64) -> bool {
         unsafe { self.fence.GetCompletedValue() >= v }
     }
 
-    /// Contexto COPY livre: anel de alocadores; backpressure só se todos
-    /// estiverem em voo (raro — a fence drena em microssegundos).
+    /// Free COPY context: ring of allocators; backpressure only if all of
+    /// them are in flight (rare — the fence drains in microseconds).
     fn copy_ctx(&mut self) -> XaResult<&mut CopyCtx> {
-        // Tenta achar um livre (fence completada).
+        // Tries to find a free one (completed fence).
         for _ in 0..MAX_COPY_CTXS {
             if self.copy_idx >= self.copy_ctxs.len() {
                 break;
@@ -208,7 +209,7 @@ impl Broker {
             }
             self.copy_idx = (self.copy_idx + 1) % MAX_COPY_CTXS;
         }
-        // Nenhum livre: cria outro (até o cap) ou espera o mais antigo.
+        // None free: create another (up to the cap) or wait on the oldest one.
         if self.copy_ctxs.len() < MAX_COPY_CTXS {
             unsafe {
                 let alloc = self
@@ -222,7 +223,7 @@ impl Broker {
             }
             return Ok(self.copy_ctxs.last_mut().unwrap());
         }
-        // Backpressure real: espera a fence do mais antigo.
+        // Real backpressure: waits on the oldest fence.
         self.async_stats.cpu_stalls += 1;
         let oldest = self
             .copy_ctxs
@@ -239,7 +240,7 @@ impl Broker {
         Ok(&mut self.copy_ctxs[idx])
     }
 
-    /// Espera bloqueante por fence (só backpressure/readback/demolição).
+    /// Blocking wait on a fence (backpressure/readback/demolition only).
     fn wait_fence(&mut self, v: u64) -> XaResult<()> {
         unsafe {
             if self.fence_done(v) {
@@ -260,8 +261,8 @@ impl Broker {
         Ok(())
     }
 
-    /// Reserva espaço no staging circular com guarda por fence.
-    /// Espera CPU apenas se a janela a sobrescrever ainda estiver em voo.
+    /// Reserves space in the circular staging with fence-based guarding.
+    /// CPU wait happens only if the window being overwritten is still in flight.
     fn stage(&mut self, size: u64) -> XaResult<u64> {
         if size > UPLOAD_HEAP_SIZE {
             return Err(XaError::OutOfVram);
@@ -271,7 +272,7 @@ impl Broker {
         }
         let start = self.upload_used;
         let end = start + size;
-        // Janelas em voo que colidem com [start, end)?
+        // In-flight windows colliding with [start, end)?
         let colliding: Vec<u64> = self
             .staging_flights
             .iter()
@@ -284,7 +285,7 @@ impl Broker {
                 self.wait_fence(fence)?;
             }
         }
-        // Limpa flights completados.
+        // Clears completed flights.
         let done: std::collections::HashSet<u64> = self
             .staging_flights
             .iter()
@@ -296,7 +297,7 @@ impl Broker {
         Ok(start)
     }
 
-    /// Encontra (ou cria) espaço numa heap DEFAULT para um placed resource.
+    /// Finds (or creates) space in a DEFAULT heap for a placed resource.
     fn slot_for(&mut self, size: u64) -> XaResult<(usize, u64)> {
         for (i, h) in self.heaps.iter_mut().enumerate() {
             let aligned = (h.used + SLICE_ALIGN - 1) / SLICE_ALIGN * SLICE_ALIGN;
@@ -329,7 +330,7 @@ impl Broker {
         Ok((self.heaps.len() - 1, 0))
     }
 
-    /// Cria a vista (placed resource) — sem upload (o upload vem por spans).
+    /// Creates the view (placed resource) — no upload (the upload comes via spans).
     fn create_view_for(&mut self, size: u64) -> XaResult<ViewHandle> {
         let (heap_idx, offset) = self.slot_for(size)?;
         let desc = D3D12_RESOURCE_DESC {
@@ -351,7 +352,7 @@ impl Broker {
                 &heap,
                 offset,
                 &desc,
-                D3D12_RESOURCE_STATE_COMMON, // buffers: decay automático
+                D3D12_RESOURCE_STATE_COMMON, // buffers: automatic decay
                 None,
                 &mut res,
             )?;
@@ -363,11 +364,11 @@ impl Broker {
         Ok(handle)
     }
 
-    /// Promove um buffer cujo canônico JÁ ESTÁ na VRAM-destino (o chamador
-    /// de fora copiou — caso do VODKA: as sections dele já são a RAM
-    /// canônica e o DMA deles já povoou a vista). Devolve o resource D3D12
-    /// da vista para o chamador amarrar em descritores. Ciclo de vida é do
-    /// chamador: `destroy_foreign` solta.
+    /// Promotes a buffer whose canonical is ALREADY in destination VRAM (the
+    /// caller copied it from outside — the VODKA case: its sections already
+    /// are the canonical RAM and their DMA has already populated the view).
+    /// Returns the view's D3D12 resource for the caller to bind into
+    /// descriptors. Life cycle belongs to the caller: `destroy_foreign` releases it.
     pub fn promote_foreign(&mut self, size: u64) -> XaResult<(ViewHandle, ID3D12Resource)> {
         let (heap_idx, offset) = self.slot_for(size)?;
         let desc = D3D12_RESOURCE_DESC {
@@ -380,8 +381,8 @@ impl Broker {
             Format: DXGI_FORMAT_UNKNOWN,
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            // Shaders do título escrevem na vista (o VODKA declara os
-            // ranges de shader writes): UAV obrigatório.
+            // The title's shaders write to the view (VODKA declares the
+            // shader write ranges): UAV is mandatory.
             Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
         };
         let heap = self.heaps[heap_idx].heap.clone();
@@ -391,7 +392,7 @@ impl Broker {
                 &heap,
                 offset,
                 &desc,
-                D3D12_RESOURCE_STATE_COMMON, // buffers: decay automático
+                D3D12_RESOURCE_STATE_COMMON, // buffers: automatic decay
                 None,
                 &mut res,
             )?;
@@ -403,15 +404,16 @@ impl Broker {
         Ok((handle, res))
     }
 
-    /// Solta uma vista criada por `promote_foreign` (ciclo de vida externo).
+    /// Releases a view created by `promote_foreign` (external life cycle).
     pub fn destroy_foreign(&mut self, view: ViewHandle) -> XaResult<()> {
         self.demote(view)
     }
 
-    /// Envia spans já coalescidos: grava N CopyBufferRegions numa única
-    /// command list, submete no Copy Engine, sinaliza a fence e grava o
-    /// Wait(fence, N) na GRAPHICS queue — a CPU não espera nada.
-    /// `spans`: (src_ram_off, dst_vram_off, len) relativos à alocação.
+    /// Submits already-coalesced spans: records N CopyBufferRegions into a
+    /// single command list, submits to the Copy Engine, signals the fence
+    /// and records the Wait(fence, N) on the GRAPHICS queue — the CPU
+    /// waits for nothing.
+    /// `spans`: (src_ram_off, dst_vram_off, len) relative to the allocation.
     pub fn submit_spans(
         &mut self,
         view: Option<ViewHandle>,
@@ -419,14 +421,14 @@ impl Broker {
         size: u64,
         spans: &[(u64, u64, u64)],
     ) -> XaResult<(ViewHandle, u64)> {
-        // Cria a vista se é a primeira promoção.
+        // Creates the view if this is the first promotion.
         let view = match view {
             Some(v) => v,
             None => self.create_view_for(size)?,
         };
         let vres = self.views[&view].res.clone();
 
-        // 1) Copia os spans para o staging (CPU→RAM mapeada; barato).
+        // 1) Copies the spans into staging (CPU→mapped RAM; cheap).
         let mut staged: Vec<(u64, u64, u64)> = Vec::with_capacity(spans.len());
         for &(soff, doff, len) in spans {
             let st = self.stage(len)?;
@@ -439,20 +441,20 @@ impl Broker {
             }
             staged.push((st, doff, len));
         }
-        // Registra os flights (fence ainda desconhecida; patch após submit).
+        // Registers the flights (fence still unknown; patched after submit).
         let flight_ids: Vec<usize> = staged
             .iter()
             .map(|&(st, _, len)| {
                 self.staging_flights.push(StagingFlight {
                     start: st,
                     end: st + len,
-                    fence: u64::MAX, // placeholder; patch após submit
+                    fence: u64::MAX, // placeholder; patched after submit
                 });
                 self.staging_flights.len() - 1
             })
             .collect();
 
-        // 2) Grava uma ÚNICA command list com todos os CopyBufferRegions.
+        // 2) Records a SINGLE command list with all the CopyBufferRegions.
         let ctx = self.copy_ctx()? as *mut CopyCtx;
         let fence_value;
         unsafe {
@@ -462,19 +464,19 @@ impl Broker {
             for &(st, doff, len) in &staged {
                 ctx.list.CopyBufferRegion(&vres, doff, &self.upload_heap, st, len);
             }
-            // Buffers decaem para COMMON sozinhos: sem barreira.
+            // Buffers decay to COMMON on their own: no barrier.
             ctx.list.Close()?;
             self.copy_queue.ExecuteCommandLists(&[Some(ctx.list.cast()?)]);
 
-            // 3) Sinaliza no Copy Engine e grava o Wait na Graphics queue:
-            //    a GPU espera em hardware; a CPU seguiu.
+            // 3) Signals on the Copy Engine and records the Wait on the
+            //    Graphics queue: the GPU waits in hardware; the CPU moved on.
             self.fence_value += 1;
             fence_value = self.fence_value;
             self.copy_queue.Signal(&self.fence, fence_value)?;
             self.graphics_queue.Wait(&self.fence, fence_value)?;
             ctx.submitted_fence = fence_value;
         }
-        // Patch das janelas de staging com a fence real.
+        // Patches the staging windows with the real fence.
         for id in flight_ids {
             self.staging_flights[id].fence = fence_value;
         }
@@ -484,10 +486,10 @@ impl Broker {
         Ok((view, fence_value))
     }
 
-    /// Lê de volta uma vista (verificação: DMA inverso, bloqueante por
-    /// natureza — readback é inspeção, não caminho de jogo).
+    /// Reads a view back (verification: inverse DMA, blocking by nature —
+    /// readback is inspection, not the game path).
     pub fn readback(&mut self, view: ViewHandle, dst: *mut u8, size: u64) -> XaResult<()> {
-        // Espera os uploads pendentes chegarem (inspeção é bloqueante).
+        // Waits for the pending uploads to arrive (inspection is blocking).
         let pending = self.fence_value;
         self.wait_fence(pending)?;
         unsafe {
@@ -531,7 +533,7 @@ impl Broker {
             let ctx = &mut *ctx;
             ctx.alloc.Reset()?;
             ctx.list.Reset(&ctx.alloc, None)?;
-            // Vista em COMMON; promoção implícita a COPY_SOURCE é legal.
+            // View in COMMON; implicit promotion to COPY_SOURCE is legal.
             ctx.list.CopyBufferRegion(&rb, 0, &vres, 0, size);
             ctx.list.Close()?;
             self.copy_queue.ExecuteCommandLists(&[Some(ctx.list.cast()?)]);
@@ -550,9 +552,9 @@ impl Broker {
         Ok(())
     }
 
-    /// Destrói a vista: drop do COM handle faz o Release.
+    /// Destroys the view: dropping the COM handle does the Release.
     pub fn demote(&mut self, view: ViewHandle) -> XaResult<()> {
-        // Espera qualquer upload em voo referenciar este recurso.
+        // Waits for any in-flight upload referencing this resource.
         let pending = self.fence_value;
         self.wait_fence(pending)?;
         let v = self.views.remove(&view).ok_or(XaError::TitleBug(view))?;
@@ -569,7 +571,7 @@ impl Broker {
         self.vram_committed
     }
 
-    /// Orçamento interno em bytes (85% do budget DXGI).
+    /// Internal budget in bytes (85% of the DXGI budget).
     pub fn budget_cap(&self) -> u64 {
         self.budget_cap
     }
@@ -584,11 +586,11 @@ impl Drop for Broker {
     }
 }
 
-// SAFETY: o Broker é acessado exclusivamente sob Mutex (ver xa_broker em
-// quem o usa). Os raw pointers (`upload_base`, `fence_event`) são recursos
-// do próprio broker, criados e destruídos dentro do Mutex — nenhum outro
-// fio os toca fora do lock. O device D3D12 e os resources COM são Send
-// por design do windows-rs (RefCell-free, contagem de referência atômica).
+// SAFETY: the Broker is accessed exclusively under a Mutex (see the xa_broker
+// wrapping whoever uses it). The raw pointers (`upload_base`, `fence_event`)
+// are the broker's own resources, created and destroyed inside the Mutex —
+// no other thread touches them outside the lock. The D3D12 device and the COM
+// resources are Send by windows-rs design (RefCell-free, atomic refcounting).
 unsafe impl Send for Broker {}
 
 #[cfg(all(test, feature = "gpu"))]
@@ -596,15 +598,15 @@ mod tests {
     use super::*;
 
     fn broker() -> Broker {
-        Broker::new().expect("device D3D12 disponível (feature gpu exige adapter)")
+        Broker::new().expect("D3D12 device available (the gpu feature requires an adapter)")
     }
 
     #[test]
     fn budget_read_from_dxgi() {
         let b = broker();
-        assert!(b.budget_cap() > 0, "budget DXGI deve ser positivo");
-        // Cap é 85% do budget: na 4060 Ti 8 GB, ~6095 MiB.
-        assert!(b.budget_cap() < 8 << 30, "cap nunca passa de 8 GB nesta classe");
+        assert!(b.budget_cap() > 0, "DXGI budget must be positive");
+        // Cap is 85% of the budget: on a 4060 Ti 8 GB, ~6095 MiB.
+        assert!(b.budget_cap() < 8 << 30, "cap never exceeds 8 GB on this class");
     }
 
     #[test]
@@ -632,17 +634,17 @@ mod tests {
         let mut b = broker();
         let size = 1 << 20;
         let mut src = vec![0u8; size];
-        // Preenche com padrão.
+        // Fills with a pattern.
         for (i, byte) in src.iter_mut().enumerate() {
             *byte = ((i).wrapping_mul(2654435761) >> 13) as u8;
         }
         let (view, _fence) = b
             .submit_spans(None, src.as_ptr(), size as u64, &[(0, 0, size as u64)])
             .expect("submit");
-        // Readback confere byte a byte.
+        // Readback checks byte by byte.
         let mut dst = vec![0u8; size];
         b.readback(view, dst.as_mut_ptr(), size as u64).expect("readback");
-        assert_eq!(src, dst, "DMA ida e volta preserva o conteúdo");
+        assert_eq!(src, dst, "DMA round trip preserves the content");
     }
 
     #[test]
@@ -650,7 +652,7 @@ mod tests {
         let mut b = broker();
         let size = 1 << 20;
         let src = vec![0u8; size];
-        // Só dois spans de 64 KiB no início e no fim.
+        // Only two 64 KiB spans, at the beginning and at the end.
         let (view, _) = b
             .submit_spans(
                 None,
@@ -659,12 +661,12 @@ mod tests {
                 &[(0, 0, 64 * 1024), (size as u64 - 64 * 1024, size as u64 - 64 * 1024, 64 * 1024)],
             )
             .expect("submit 2 spans");
-        // A vista existe e aceita readback integral.
+        // The view exists and accepts a full readback.
         let mut dst = vec![0u8; size];
         b.readback(view, dst.as_mut_ptr(), size as u64).expect("readback");
-        // O meio não foi escrito (buffers decaem para COMMON; o placed
-        // resource começa não-definido, então só conferimos os spans).
-        // (Verificação real de conteúdo só nos ranges enviados.)
+        // The middle was not written (buffers decay to COMMON; the placed
+        // resource starts undefined, so we only check the spans).
+        // (Real content verification only on the submitted ranges.)
         assert!(dst[..64 * 1024].iter().all(|&b| b == 0));
     }
 
@@ -676,18 +678,18 @@ mod tests {
         let spans: Vec<(u64, u64, u64)> = (0..10u64).map(|k| (k * 64 * 1024, k * 64 * 1024, 64 * 1024)).collect();
         let before = b.async_stats.submits;
         let (_view, _) = b.submit_spans(None, src.as_ptr(), size as u64, &spans).expect("submit");
-        assert_eq!(b.async_stats.submits, before + 1, "N spans = 1 submissão");
-        assert_eq!(b.async_stats.copies_sent, before + 10 + 0); // copies_sent acumula
+        assert_eq!(b.async_stats.submits, before + 1, "N spans = 1 submission");
+        assert_eq!(b.async_stats.copies_sent, before + 10 + 0); // copies_sent accumulates
     }
 
     #[test]
     fn slot_for_allocates_and_recycles_heaps() {
         let mut b = broker();
         let v1 = b.create_view_for(16 << 20).expect("16 MiB");
-        let v2 = b.create_view_for(16 << 20).expect("16 MiB de novo");
+        let v2 = b.create_view_for(16 << 20).expect("16 MiB again");
         assert_ne!(v1, v2);
-        // Duas heaps grandes: a segunda view vai na mesma heap (encaixe).
-        assert!(b.heaps.len() <= 2, "encaixe em heap existente");
+        // Two large heaps: the second view goes into the same heap (it fits).
+        assert!(b.heaps.len() <= 2, "fits into an existing heap");
     }
 
     #[test]
@@ -700,7 +702,7 @@ mod tests {
             let (_, fence) = b
                 .submit_spans(None, src.as_ptr(), size as u64, &[(0, 0, size as u64)])
                 .expect("submit");
-            assert!(fence > last, "fence monotônica");
+            assert!(fence > last, "monotonic fence");
             last = fence;
         }
     }

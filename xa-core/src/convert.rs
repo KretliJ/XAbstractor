@@ -1,95 +1,95 @@
-//! CONVERT: classificação e filtro das chamadas que cruzam GPU→CPU.
+//! CONVERT: classification and filter of calls crossing GPU→CPU.
 //!
-//! As quatro classes (decididas por verificação no VODKA, memória #368–371):
-//! - `Convert`: independente + low-arith + dados no canônico + sem overhead
-//!   novo + prioridade baixa. Executa síncrono na CPU.
-//! - `ConvertAsync`: independente mas o resultado é consumido adiante —
-//!   roda em worker de prioridade média/baixa com entrega por fence.
-//! - `Conditional`: async viável, mas cria custo novo (ex.: detile) —
-//!   só converte quando a CPU está ociosa (sinal do medidor).
-//! - `KeepGpu`: caminho crítico ou dependente de co-execução — nunca cruza.
+//! The four classes (decided by verification in VODKA, memory #368–371):
+//! - `Convert`: independent + low-arith + data in canonical + no new
+//!   overhead + low priority. Runs synchronously on the CPU.
+//! - `ConvertAsync`: independent but the result is consumed later —
+//!   runs on a medium/low priority worker with fence-based delivery.
+//! - `Conditional`: async is viable but creates new cost (e.g. detile) —
+//!   only converts when the CPU is idle (meter signal).
+//! - `KeepGpu`: critical path or co-execution dependent — never crosses.
 //!
-//! O filtro é a função `classify`: três perguntas na ordem
-//! (independência → overhead → prioridade), cada uma cortando.
+//! The filter is the `classify` function: three questions in order
+//! (independence → overhead → priority), each one cutting.
 
-/// Tipos de trabalho que o núcleo trocado pode rotear.
+/// Kinds of work the swapped-out core can route.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Work {
-    /// Compare/hash de peças 64 KiB (o copyback do VODKA): cada peça lê
-    /// só o seu range, resultado é bitmap de "difere".
+    /// Compare/hash of 64 KiB chunks (the VODKA copyback): each chunk reads
+    /// only its own range, result is a "differs" bitmap.
     HashCompare,
-    /// Scatter de entries (src_off/dst_off/len): puro memmove por entry.
+    /// Scatter of entries (src_off/dst_off/len): pure memmove per entry.
     Scatter,
-    /// Hash "before-twin" das peças antes do submit (pode atrasar 1 frame).
+    /// "Before-twin" hash of the chunks before submit (may lag 1 frame).
     HashBeforeTwin,
-    /// Unswizzle BCn (detile): custo novo na CPU (365 MB/s medidos),
-    /// justifica só com CPU ociosa.
+    /// BCn unswizzle (detile): new cost on the CPU (365 MB/s measured),
+    /// justified only with an idle CPU.
     GpuDetile,
-    /// Decode de índices/posições para RT build: caminho crítico do
-    /// MESMO frame (decode→build→trace).
+    /// Index/position decode for RT build: critical path of the SAME
+    /// frame (decode→build→trace).
     RtDecode,
-    /// Builds de estrutura RT: incremental, hardware-specific.
+    /// RT structure builds: incremental, hardware-specific.
     RtBuild,
-    /// Draws / DispatchMesh / DispatchRays: razão de ser do silício.
+    /// Draws / DispatchMesh / DispatchRays: the reason the silicon exists.
     Render,
-    /// Presentation path: ordem absoluta com o present.
+    /// Presentation path: absolute ordering with the present.
     Present,
 }
 
-/// A decisão do filtro.
+/// The filter's decision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Route {
-    /// CPU síncrono, sobre o canônico quente.
+    /// Synchronous CPU, over the hot canonical.
     Convert,
-    /// CPU em worker de prioridade média/baixa, entrega por fence.
+    /// CPU on a medium/low priority worker, fence-based delivery.
     ConvertAsync,
-    /// CPU só se o medidor de ociosidade da CPU disparar.
+    /// CPU only if the CPU idleness meter fires.
     Conditional,
-    /// Fica na GPU.
+    /// Stays on the GPU.
     KeepGpu,
 }
 
-/// Características de um call-site, preenchidas na classificação manual
-/// (o código do call-site declara, o filtro não infere).
+/// Characteristics of a call-site, filled in during manual classification
+/// (the call-site code declares; the filter does not infer).
 #[derive(Debug, Clone, Copy)]
 pub struct Site {
     pub work: Work,
-    /// A chamada não depende de executar junto de outras (ordencação).
+    /// The call does not depend on running alongside others (ordering).
     pub order_independent: bool,
-    /// O caminho CPU não custa mais que o GPU nem cria trabalho novo.
+    /// The CPU path costs no more than the GPU one and creates no new work.
     pub no_new_overhead: bool,
-    /// Pode rodar em prioridade média/baixa sem atrasar o frame.
+    /// Can run at medium/low priority without delaying the frame.
     pub low_priority_ok: bool,
-    /// O resultado é consumido depois da latência de um worker CPU.
+    /// The result is consumed later than one CPU worker's latency.
     pub result_deferred: bool,
-    /// A CPU está ociosa neste momento (sinal do medidor; ignorado
-    /// quando o site não é Conditional).
+    /// The CPU is idle at this moment (meter signal; ignored when the
+    /// site is not Conditional).
     pub cpu_idle: bool,
 }
 
-/// A função de classificação: as três perguntas na ordem.
+/// The classification function: the three questions in order.
 pub fn classify(s: &Site) -> Route {
     use Work::*;
-    // Pergunta 1: dependência de co-execução derruba qualquer coisa.
+    // Question 1: co-execution dependency kills anything.
     if !s.order_independent {
         return Route::KeepGpu;
     }
-    // Trabalhos que o silício de renderiza ou RT existe para fazer.
+    // Work the render or RT silicon exists to do.
     match s.work {
         RtBuild | Render | Present => return Route::KeepGpu,
         RtDecode => {
-            // Caminho crítico do mesmo frame: prioridade do frame vence.
+            // Same-frame critical path: frame priority wins.
             return Route::KeepGpu;
         }
         _ => {}
     }
-    // Pergunta 2: overhead novo não é conversão, é regressão.
+    // Question 2: new overhead is not conversion, it is regression.
     match s.work {
         GpuDetile => {
             if !s.cpu_idle {
                 return Route::KeepGpu;
             }
-            // Ociosa: o custo novo cabe — mas ainda é async.
+            // Idle: the new cost fits — but it is still async.
             return Route::Conditional;
         }
         _ => {}
@@ -97,7 +97,7 @@ pub fn classify(s: &Site) -> Route {
     if !s.no_new_overhead {
         return Route::KeepGpu;
     }
-    // Pergunta 3: prioridade baixa/média exige resultado adiado para async.
+    // Question 3: low/medium priority requires a deferred result for async.
     if s.low_priority_ok && s.result_deferred {
         Route::ConvertAsync
     } else if s.low_priority_ok {
@@ -152,7 +152,7 @@ mod tests {
 
     #[test]
     fn rt_decode_never_crosses_critical_path() {
-        // Filtro final derrubou o RT decode: caminho crítico mesmo frame.
+        // Final filter rejected the RT decode: same-frame critical path.
         assert_eq!(classify(&site(Work::RtDecode)), Route::KeepGpu);
     }
 
@@ -186,7 +186,7 @@ mod tests {
 
     #[test]
     fn deferred_but_not_low_priority_stays_gpu() {
-        // Async viável mas o site precisa do resultado em alta prioridade.
+        // Async viable but the site needs the result at high priority.
         let mut s = site(Work::HashCompare);
         s.low_priority_ok = false;
         s.result_deferred = true;

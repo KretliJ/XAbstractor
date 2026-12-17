@@ -1,8 +1,8 @@
-//! RAM canônica: commit puro, ordem que o Windows aceita sem sobressalto.
+//! Canonical RAM: pure commit, in an order Windows accepts without flinching.
 //!
-//! `VirtualAlloc` commit = páginas de demanda zero-fill. O dado EXISTE
-//! aqui e o processo continua um processo ordinário: commit não toca
-//! budget de VRAM, não desperta VidMm, não exige privilégios.
+//! `VirtualAlloc` commit = demand-zero-fill pages. The data EXISTS here
+//! and the process remains an ordinary process: commit does not touch
+//! VRAM budget, does not wake VidMm, requires no privileges.
 
 use crate::{XaError, XaResult};
 use windows::Win32::System::Memory::{
@@ -16,9 +16,9 @@ pub fn align_up(size: u64) -> u64 {
     (size + GRANULARITY - 1) / GRANULARITY * GRANULARITY
 }
 
-/// Commit em RAM: reservar+commitar de uma vez (O(1) em endereçamento,
-/// demanda só materializa páginas tocadas — que é exatamente o que
-/// queremos: existir custa RSS só do que o cliente realmente usa).
+/// Commit in RAM: reserve+commit in one go (O(1) in address space;
+/// demand only materializes touched pages — which is exactly what we
+/// want: existing costs only the RSS of what the client actually uses).
 pub fn commit(size: u64) -> XaResult<*mut u8> {
     let aligned = align_up(size);
     unsafe {
@@ -35,7 +35,7 @@ pub fn commit(size: u64) -> XaResult<*mut u8> {
     }
 }
 
-/// Descommit (libera de volta ao SO por inteiro — a região inteira).
+/// Decommit (releases the whole region back to the OS).
 pub fn decommit(va: *mut u8, _size: u64) -> XaResult<()> {
     unsafe {
         if VirtualFree(va as _, 0, MEM_RELEASE).is_err() {
@@ -82,7 +82,7 @@ mod tests {
             unsafe { *va = 0xAA; }
             ptrs.push(va);
         }
-        // Endereços distintos (o SO não reusa uma região viva).
+        // Distinct addresses (the OS does not reuse a live region).
         for i in 0..n {
             for j in (i + 1)..n {
                 assert_ne!(ptrs[i], ptrs[j]);
@@ -95,11 +95,11 @@ mod tests {
 
     #[test]
     fn large_commit_4gib_succeeds_touching_first_page_only() {
-        // A demanda materializa só o tocado: 4 GiB commitados, 1 página tocada.
+        // Demand materializes only what is touched: 4 GiB committed, 1 page touched.
         let size = 4u64 << 30;
         let va = commit(size).expect("commit 4 GiB");
         unsafe { *va = 0xAB; assert_eq!(*va, 0xAB); }
-        // Toca a última página também (endereçamento, não RSS).
+        // Touches the last page too (address space, not RSS).
         unsafe { *va.add((size - 1) as usize) = 0xCD; assert_eq!(*va.add((size - 1) as usize), 0xCD); }
         decommit(va, size).expect("decommit");
     }

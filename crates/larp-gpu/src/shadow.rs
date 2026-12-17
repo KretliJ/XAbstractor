@@ -338,11 +338,12 @@ fn card_for(size: u64, spilled: &mut bool) -> Option<ID3D12Resource> {
     if !host.card_ready() {
         return None;
     }
-    // XAbstractor backend (LARP_MEM_BACKEND=xa): a card copy é uma VISTA
-    // do broker xa (heap placed nossa) em vez de um committed buffer.
-    // O canônico continua sendo a section do título; shaders veem a vista.
-    // Refresh e copy-back desta cópia são no-op (`Card::xa_view`) — nada
-    // copia de volta: eviction solta a vista e o canônico sobrevive.
+    // XAbstractor backend (LARP_MEM_BACKEND=xa): a card copy is a VIEW
+    // from the xa broker (one of our placed heaps) instead of a committed
+    // buffer. The canonical stays the title's section; shaders see the
+    // view. Refresh and copy-back of this copy are no-ops (`Card::xa_view`)
+    // - nothing copies back: eviction drops the view, the canonical lives
+    // on.
     if xa_view_enabled() {
         if !crate::cardmem::may_place(size) {
             *spilled = true;
@@ -377,7 +378,7 @@ fn card_for(size: u64, spilled: &mut bool) -> Option<ID3D12Resource> {
     buffer
 }
 
-/// O backend xa está ativo? Lido uma vez (o knob não muda no meio do run).
+/// Is the xa backend on? Read once (the knob never flips mid-run).
 pub(crate) fn xa_view_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -387,11 +388,11 @@ pub(crate) fn xa_view_enabled() -> bool {
     })
 }
 
-/// O broker xa-core (um por processo; device D3D12 compartilhado com o
-/// host deles não é necessário — o broker cria o seu).
+/// The xa-core broker (one per process; sharing the host's D3D12 device
+/// is unnecessary - the broker creates its own).
 thread_local! {
-    /// O handle da última vista xa criada por `card_for` nesta thread
-    /// (lido por `mirrored` logo em seguida, mesma thread).
+    /// The handle of the last xa view created by `card_for` on this
+    /// thread (read by `mirrored` right after, same thread).
     static LAST_XA_HANDLE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
@@ -403,8 +404,8 @@ pub(crate) fn xa_broker() -> &'static Mutex<xa_core::vram::Broker> {
     &BROKER
 }
 
-/// A linha de diagnóstico do backend xa: lotes do ledger (lado hle) + vistas
-/// do broker (lado gpu). Chamada pela hle na cadência do card memory summary.
+/// The xa backend's diagnostics line: ledger batches (hle side) + broker
+/// views (gpu side). Called by the hle on the card memory summary cadence.
 pub fn xa_summary() -> (u64, u64, u64, u64, u64, u64) {
     let broker = xa_broker().lock().unwrap_or_else(|e| e.into_inner());
     (
@@ -2824,6 +2825,16 @@ impl Shadow {
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
         let _zone = larp_tracy::zone_fine!("mirror: shader writes declared");
         self.place.wrote();
+        // XAbstractor view: shaders write the VIEW, not the host copy —
+        // nothing goes back to title memory (place-once: the view holds
+        // the live state). Declaring flights/snapshots here would make
+        // `merge_under_writes` copy stale host-copy bytes into title
+        // memory, corrupting the canonical. The list still holds the copy
+        // while the writes are in flight.
+        if self.xa_view {
+            list.hold_copy(self);
+            return;
+        }
         // The fed heap: what shaders write stays in its card buffer, and
         // nothing comes back (the title's CPU reads none of it). The list
         // holds it, as any copy it uses.
@@ -2897,6 +2908,11 @@ impl Shadow {
     /// frame).
     pub(crate) fn writing(&self, address: usize, len: usize) {
         if self.owned {
+            return;
+        }
+        // XAbstractor view: shader writes stay in the view; no flights,
+        // no snapshots, no copy-back (place-once).
+        if self.xa_view {
             return;
         }
         if self.mapped {
@@ -3400,6 +3416,13 @@ impl Shadow {
         let _zone = larp_tracy::zone_fine!("mirror: bring a range up to date");
         // Memory the GPU owns: the copy holds its bytes.
         if self.owned {
+            return 0;
+        }
+        // XAbstractor view: nothing reads the host copy (the refresh goes
+        // title→view by the broker's copy engine, and CPU reads of this
+        // copy don't exist in gameplay). Copying title→host copy here is
+        // dead work; the view is fed by `refresh`'s submit_spans.
+        if self.xa_view {
             return 0;
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
@@ -5777,20 +5800,19 @@ fn mirrored(start: u64, len: u64, card_only: bool) -> Option<Shadow> {
         },
     )?;
     crate::host::name(&buffer, || format!("title buffer {start:#x}+{len:#x}"));
-    // XAbstractor backend: a cópia card é uma VISTA do broker xa. O Shadow
-    // usa a vista como buffer (shaders leem ela), e a Card NÃO nasce — sem
-    // Card não há refresh para card, nem copy-back, nem hash: nada copia
-    // de volta. O host copy deles (CPU side) continua para as escritas do
-    // título (write_mapped etc.); shaders escrevem na vista, e o merge
-    // deles para vista-xa é futuro (degrau 4: WriteWatch no canônico).
+    // XAbstractor backend: the card copy is a VIEW from the xa broker.
+    // The Shadow uses the view as its buffer (shaders read it), and the
+    // Card is NOT born - without a Card there is no card refresh, no
+    // copy-back, no hashing: nothing copies back. Their host copy (CPU
+    // side) stays for title writes (write_mapped etc.); shaders write the
+    // view. Merging their cycle into xa views was the next step
+    // (WriteWatch on the canonical).
     let xa_card = xa_view_enabled() && on_card.is_some();
     let (buffer, card) = match on_card {
         Some(on_card) => {
             crate::host::name(&on_card, || format!("title buffer {start:#x}+{len:#x} on the card"));
             if xa_card {
                 tracing::info!(start = format_args!("{start:#x}"), len, "xa backend: card copy is an abstractor view, no card cycle");
-                // O handle da vista xa é recuperado do broker pelo GPVA
-                // (cada promote_foreign registra handle→resource).
                 (on_card, None)
             } else {
                 tracing::debug!(start = format_args!("{start:#x}"), len, "host copy: a buffer's is in the card's memory");
@@ -5825,9 +5847,9 @@ fn mirrored(start: u64, len: u64, card_only: bool) -> Option<Shadow> {
     }
     shadow.slab = slab;
     shadow.card = card;
-    // XAbstractor: o Shadow carrega a marca de vista xa para o refresh
-    // redirecionar título→vista pelo Copy Engine do broker (spans
-    // coalescidos, fence na graphics queue) sem host-copy cycle.
+    // XAbstractor: the Shadow carries the xa-view mark so the refresh
+    // redirects title→view through the broker's copy engine (coalesced
+    // spans, fence on the graphics queue) with no host-copy cycle.
     shadow.xa_view = xa_card;
     if spilled {
         shadow.place.spilled();
