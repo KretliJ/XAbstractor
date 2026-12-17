@@ -1748,6 +1748,29 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
             "title memory: the title asked how much it uses"
         );
     }
+    // XAbstractor backend: a nossa linha de diagnóstico, pendurada na
+    // cadência de pergunta do título (o título pergunta seguido; a cada
+    // 1.024 perguntas uma linha nossa sai — e a primeira pergunta já loga).
+    if xa_backend() {
+        static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let said = SAID.fetch_add(1, Ordering::Relaxed);
+        if said == 0 || asked.is_multiple_of(256) {
+            let (pages, bytes) = xa_ledger_stats();
+            let (views, committed, budget, submits, copies, stalls) =
+                larp_gpu::shadow::xa_summary();
+            tracing::info!(
+                pages,
+                ledger_mib = bytes >> 20,
+                views,
+                broker_committed_mb = committed >> 20,
+                broker_budget_mb = budget >> 20,
+                submits,
+                copies_sent = copies,
+                cpu_stalls = stalls,
+                "xa memory summary"
+            );
+        }
+    }
     // SAFETY: checked non-null; the title passes room for the structure.
     unsafe { out.write(stats) };
     1

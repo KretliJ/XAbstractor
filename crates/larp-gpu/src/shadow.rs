@@ -331,6 +331,24 @@ fn card_for(size: u64, spilled: &mut bool) -> Option<ID3D12Resource> {
     if !host.card_ready() {
         return None;
     }
+    // XAbstractor backend (LARP_MEM_BACKEND=xa): a card copy é uma VISTA
+    // do broker xa (heap placed nossa) em vez de um committed buffer.
+    // O canônico continua sendo a section do título; shaders veem a vista.
+    // Refresh e copy-back desta cópia são no-op (`Card::xa_view`) — nada
+    // copia de volta: eviction solta a vista e o canônico sobrevive.
+    if xa_view_enabled() {
+        if !crate::cardmem::may_place(size) {
+            *spilled = true;
+            return None;
+        }
+        return xa_broker().lock().unwrap_or_else(|e| e.into_inner())
+            .promote_foreign(size)
+            .map(|(_, res)| res)
+            .inspect(|_| {
+                tracing::info!(size, "xa backend: card copy is an abstractor view");
+            })
+            .ok();
+    }
     // Only while the card has room by the layer's budget
     // (`crate::cardmem::may_place`), and [`CARD_MOST`] at most.
     if !crate::cardmem::may_place(size) {
@@ -347,6 +365,40 @@ fn card_for(size: u64, spilled: &mut bool) -> Option<ID3D12Resource> {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
     }
     buffer
+}
+
+/// O backend xa está ativo? Lido uma vez (o knob não muda no meio do run).
+pub(crate) fn xa_view_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_MEM_BACKEND")
+            .map(|v| v.eq_ignore_ascii_case("xa"))
+            .unwrap_or(false)
+    })
+}
+
+/// O broker xa-core (um por processo; device D3D12 compartilhado com o
+/// host deles não é necessário — o broker cria o seu).
+pub(crate) fn xa_broker() -> &'static Mutex<xa_core::vram::Broker> {
+    static BROKER: std::sync::LazyLock<Mutex<xa_core::vram::Broker>> =
+        std::sync::LazyLock::new(|| {
+            Mutex::new(xa_core::vram::Broker::new().expect("xa broker: device D3D12"))
+        });
+    &BROKER
+}
+
+/// A linha de diagnóstico do backend xa: lotes do ledger (lado hle) + vistas
+/// do broker (lado gpu). Chamada pela hle na cadência do card memory summary.
+pub fn xa_summary() -> (u64, u64, u64, u64, u64, u64) {
+    let broker = xa_broker().lock().unwrap_or_else(|e| e.into_inner());
+    (
+        broker.views_active() as u64,
+        broker.vram_committed(),
+        broker.budget_cap(),
+        broker.async_stats.submits,
+        broker.async_stats.copies_sent,
+        broker.async_stats.cpu_stalls,
+    )
 }
 
 /// The most bytes of windows outside buffers whose copies are buffers in
@@ -5692,20 +5744,32 @@ fn mirrored(start: u64, len: u64, card_only: bool) -> Option<Shadow> {
         },
     )?;
     crate::host::name(&buffer, || format!("title buffer {start:#x}+{len:#x}"));
+    // XAbstractor backend: a cópia card é uma VISTA do broker xa. O Shadow
+    // usa a vista como buffer (shaders leem ela), e a Card NÃO nasce — sem
+    // Card não há refresh para card, nem copy-back, nem hash: nada copia
+    // de volta. O host copy deles (CPU side) continua para as escritas do
+    // título (write_mapped etc.); shaders escrevem na vista, e o merge
+    // deles para vista-xa é futuro (degrau 4: WriteWatch no canônico).
+    let xa_card = xa_view_enabled() && on_card.is_some();
     let (buffer, card) = match on_card {
         Some(on_card) => {
             crate::host::name(&on_card, || format!("title buffer {start:#x}+{len:#x} on the card"));
-            tracing::debug!(start = format_args!("{start:#x}"), len, "host copy: a buffer's is in the card's memory");
-            let card = Card {
-                staging: buffer,
-                before: Mutex::default(),
-                dirty: Mutex::default(),
-                has_dirty: AtomicBool::new(false),
-                sent: Mutex::default(),
-                has_sent: AtomicBool::new(false),
-                size,
-            };
-            (on_card, Some(card))
+            if xa_card {
+                tracing::info!(start = format_args!("{start:#x}"), len, "xa backend: card copy is an abstractor view, no card cycle");
+                (on_card, None)
+            } else {
+                tracing::debug!(start = format_args!("{start:#x}"), len, "host copy: a buffer's is in the card's memory");
+                let card = Card {
+                    staging: buffer,
+                    before: Mutex::default(),
+                    dirty: Mutex::default(),
+                    has_dirty: AtomicBool::new(false),
+                    sent: Mutex::default(),
+                    has_sent: AtomicBool::new(false),
+                    size,
+                };
+                (on_card, Some(card))
+            }
         }
         None => (buffer, None),
     };

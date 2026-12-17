@@ -363,6 +363,51 @@ impl Broker {
         Ok(handle)
     }
 
+    /// Promove um buffer cujo canônico JÁ ESTÁ na VRAM-destino (o chamador
+    /// de fora copiou — caso do VODKA: as sections dele já são a RAM
+    /// canônica e o DMA deles já povoou a vista). Devolve o resource D3D12
+    /// da vista para o chamador amarrar em descritores. Ciclo de vida é do
+    /// chamador: `destroy_foreign` solta.
+    pub fn promote_foreign(&mut self, size: u64) -> XaResult<(ViewHandle, ID3D12Resource)> {
+        let (heap_idx, offset) = self.slot_for(size)?;
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Alignment: 0,
+            Width: size,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_UNKNOWN,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            // Shaders do título escrevem na vista (o VODKA declara os
+            // ranges de shader writes): UAV obrigatório.
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        };
+        let heap = self.heaps[heap_idx].heap.clone();
+        let mut res: Option<ID3D12Resource> = None;
+        unsafe {
+            self.device.CreatePlacedResource(
+                &heap,
+                offset,
+                &desc,
+                D3D12_RESOURCE_STATE_COMMON, // buffers: decay automático
+                None,
+                &mut res,
+            )?;
+        }
+        let res = res.ok_or(XaError::OutOfVram)?;
+        let handle = self.next_view;
+        self.next_view += 1;
+        self.views.insert(handle, View { res: res.clone(), heap_idx, offset, size });
+        Ok((handle, res))
+    }
+
+    /// Solta uma vista criada por `promote_foreign` (ciclo de vida externo).
+    pub fn destroy_foreign(&mut self, view: ViewHandle) -> XaResult<()> {
+        self.demote(view)
+    }
+
     /// Envia spans já coalescidos: grava N CopyBufferRegions numa única
     /// command list, submete no Copy Engine, sinaliza a fence e grava o
     /// Wait(fence, N) na GRAPHICS queue — a CPU não espera nada.
@@ -538,6 +583,13 @@ impl Drop for Broker {
         }
     }
 }
+
+// SAFETY: o Broker é acessado exclusivamente sob Mutex (ver xa_broker em
+// quem o usa). Os raw pointers (`upload_base`, `fence_event`) são recursos
+// do próprio broker, criados e destruídos dentro do Mutex — nenhum outro
+// fio os toca fora do lock. O device D3D12 e os resources COM são Send
+// por design do windows-rs (RefCell-free, contagem de referência atômica).
+unsafe impl Send for Broker {}
 
 #[cfg(all(test, feature = "gpu"))]
 mod tests {

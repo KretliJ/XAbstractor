@@ -292,6 +292,7 @@ dependencies = [
  "tracing",
  "windows",
  "windows-sys",
+ "xa-core",
  "zlib-rs",
 ]
 
